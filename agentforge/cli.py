@@ -19,6 +19,22 @@ from .state import StateManager
 from .errors import format_user_error, format_detailed_error, validate_api_keys
 from . import __version__
 
+def _load_dotenv() -> None:
+    for env_file in [Path(".env"), Path(".env.local")]:
+        if env_file.exists():
+            with open(env_file, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if "=" in line:
+                        key, _, value = line.partition("=")
+                        key = key.strip()
+                        value = value.strip().strip('"').strip("'")
+                        if key and key not in os.environ:
+                            os.environ[key] = value
+
+
 app = typer.Typer(
     name="agentforge",
     help="AgentForge - Hierarchical multi-agent autonomous coding system",
@@ -68,7 +84,8 @@ def run(
     prompt: Optional[str] = typer.Argument(None, help="The coding task prompt"),
     config: Optional[str] = typer.Option(None, "--config", "-c", help="Path to config YAML file"),
     file: Optional[str] = typer.Option(None, "--file", "-f", help="Read prompt from file"),
-    unsafe: bool = typer.Option(False, "--unsafe", help="Allow unrestricted shell commands"),
+    unsafe: bool = typer.Option(False, "--unsafe", help="Allow all shell commands"),
+    safe: bool = typer.Option(False, "--safe", help="Read-only mode: no file writes or shell commands"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose logging"),
     iterations: Optional[int] = typer.Option(None, "--iterations", "-i", help="Max iterations"),
     interactive: str = typer.Option("auto", "--interactive", help="auto | confirm-writes | confirm-all"),
@@ -77,6 +94,7 @@ def run(
 ):
     """Start an autonomous coding session."""
     _setup_logging("DEBUG" if verbose else "INFO")
+    _load_dotenv()
 
     if file:
         with open(file, "r") as f:
@@ -97,11 +115,14 @@ def run(
     issues = validate_api_keys(cfg.model_dump())
     if issues and not dry_run:
         for issue in issues:
-            console.print(f"[yellow]Warning: {issue}[/yellow]")
+            console.print(f"[red bold]BLOCKED: {issue}[/red bold]")
+        console.print("\n[yellow]Run [bold]agentforge setup[/bold] to configure your API keys, or use [bold]--config configs/local_llama.yaml[/bold] for local LLMs.[/yellow]")
+        raise typer.Exit(1)
 
     orchestrator = Orchestrator(
         cfg,
         unsafe_mode=unsafe,
+        safe_mode=safe,
         interaction_mode=interaction_mode,
         dry_run=dry_run,
         max_budget=max_budget if max_budget > 0 else cfg.max_budget_usd,
@@ -130,6 +151,7 @@ def resume(
 ):
     """Resume a previous interrupted session."""
     _setup_logging("DEBUG" if verbose else "INFO")
+    _load_dotenv()
 
     cfg = _load_config(config)
     state_manager = StateManager(cfg.project.root)
@@ -208,29 +230,47 @@ def rollback(
             console.print(f"[red]No checkpoint found for task {task_id}[/red]")
             raise typer.Exit(1)
         cp_path = candidates[-1]
+        with open(cp_path, "r", encoding="utf-8") as f:
+            cp_data = f.read()
+        from .models import ProjectState
+        cp_state = ProjectState.from_json(cp_data)
     else:
         cp_state = state_manager.get_latest_checkpoint()
         if not cp_state:
             console.print("[red]No checkpoints available.[/red]")
             raise typer.Exit(1)
-        state_manager.save(cp_state)
-        console.print("[green]Rolled back to latest checkpoint.[/green]")
-        return
 
-    with open(cp_path, "r", encoding="utf-8") as f:
-        cp_data = f.read()
-
-    from .models import ProjectState
-    cp_state = ProjectState.from_json(cp_data)
     state_manager.save(cp_state)
 
-    try:
-        import subprocess
-        subprocess.run(["git", "checkout", "."], cwd=cfg.project.root, capture_output=True, timeout=10)
-    except Exception:
-        pass
+    file_tree = cp_state.file_tree
+    if file_tree:
+        for rel_path, content in file_tree.items():
+            full_path = os.path.join(cfg.project.root, rel_path)
+            os.makedirs(os.path.dirname(full_path), exist_ok=True)
+            with open(full_path, "w", encoding="utf-8") as f:
+                f.write(content)
+        console.print(f"[green]Restored {len(file_tree)} files from checkpoint.[/green]")
+    else:
+        try:
+            import subprocess
+            result = subprocess.run(
+                ["git", "log", "--oneline", "-5"],
+                cwd=cfg.project.root, capture_output=True, text=True, timeout=10,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                commit_hash = result.stdout.strip().split("\n")[0].split()[0]
+                subprocess.run(
+                    ["git", "checkout", commit_hash, "--", "."],
+                    cwd=cfg.project.root, capture_output=True, timeout=10,
+                )
+                console.print(f"[green]Restored files from git commit {commit_hash}.[/green]")
+            else:
+                console.print("[yellow]No file snapshots or git history available for rollback.[/yellow]")
+        except Exception:
+            console.print("[yellow]Git not available for file rollback.[/yellow]")
 
-    console.print(f"[green]Rolled back to checkpoint for task {task_id}[/green]")
+    target_id = task_id or "latest"
+    console.print(f"[green]Rolled back to checkpoint {target_id}.[/green]")
 
 
 @app.command()
@@ -307,6 +347,7 @@ def agents(
 def init(
     name: str = typer.Option("my-project", "--name", "-n", help="Project name"),
     language: str = typer.Option("python", "--language", "-l", help="Programming language"),
+    skip_setup: bool = typer.Option(False, "--skip-setup", help="Skip the setup wizard"),
 ):
     """Initialize a new AgentForge project."""
     project_dir = Path(name)
@@ -323,6 +364,20 @@ def init(
         "OLLAMA_BASE_URL=http://localhost:11434\n"
     )
 
+    default_config_src = Path(__file__).parent.parent / "configs" / "default.yaml"
+    config_dest = project_dir / "agentforge.yaml"
+    if default_config_src.exists() and not config_dest.exists():
+        import shutil
+        shutil.copy2(str(default_config_src), str(config_dest))
+
+    gitignore = project_dir / ".gitignore"
+    if not gitignore.exists():
+        gitignore.write_text(
+            "__pycache__/\n*.py[cod]\n*.egg-info/\ndist/\nbuild/\n"
+            ".pytest_cache/\n.ruff_cache/\n.agentforge/\n*.bak\n"
+            ".env\n.venv/\nvenv/\nnode_modules/\n"
+        )
+
     try:
         import subprocess
         subprocess.run(["git", "init"], cwd=str(project_dir), capture_output=True, timeout=10)
@@ -332,9 +387,15 @@ def init(
     console.print(f"[green]Project '{name}' initialized![/green]")
     console.print(f"  Directory: {project_dir.resolve()}")
     console.print(f"  Language: {language}")
-    console.print("\nNext steps:")
-    console.print(f"  cd {name}")
-    console.print('  agentforge run "Build a web server"')
+    console.print(f"  Config: {config_dest.name}")
+
+    if not skip_setup:
+        console.print("\n[bold]Running setup wizard...[/bold]")
+        setup(config_path=str(config_dest))
+    else:
+        console.print("\nNext steps:")
+        console.print(f"  cd {name}")
+        console.print('  agentforge run "Build a web server"')
 
 
 @app.command()
@@ -394,10 +455,10 @@ def setup(
         env_var = f"{'OPENAI' if provider == 'openai' else 'ANTHROPIC'}_API_KEY"
         if api_key:
             os.environ[env_var] = api_key
-        config_data["providers"] = {provider: {"api_key": f"${{{env_var}}}"}}
+        config_data["providers"] = {provider: {"api_key": api_key or f"${{{env_var}}}"}}
 
     if provider == "ollama":
-        config_data["providers"] = {"ollama": {"base_url": base_url if 'base_url' in dir() else "http://localhost:11434"}}
+        config_data["providers"] = {"ollama": {"base_url": base_url if "base_url" in locals() else "http://localhost:11434"}}
 
     import yaml
     with open(config_path, "w") as f:

@@ -172,6 +172,12 @@ class TerminalUI:
     def show_task_start(self, iteration: int, task_id: str, description: str, worker: str) -> None:
         self.log_activity(f"Task {task_id} -> {worker}: {description[:50]}")
 
+    def show_stream_token(self, agent_name: str, token: str) -> None:
+        if self._live and self._live.is_started:
+            pass
+        else:
+            console.print(token, end="", highlight=False)
+
     def show_review_result(self, verdict: ReviewVerdict, feedback: str) -> None:
         style, symbol = VERDICT_STYLES.get(verdict, ("bold white", "?"))
         self.log_activity(f"Review: {symbol} {verdict.value}")

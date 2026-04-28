@@ -40,6 +40,10 @@ class ReadFileTool(Tool):
             if not os.path.isfile(resolved):
                 return ToolResult(tool_name=self.name, success=False, error=f"File not found: {path}")
 
+            file_size = os.path.getsize(resolved)
+            if file_size > 1024 * 1024:
+                return ToolResult(tool_name=self.name, success=False, error=f"File too large ({file_size // 1024}KB). Use offset/limit to read in chunks.")
+
             with open(resolved, "r", encoding="utf-8", errors="replace") as f:
                 lines = f.readlines()
 
@@ -79,8 +83,18 @@ class WriteFileTool(Tool):
     def __init__(self, project_root: str):
         self.project_root = os.path.realpath(project_root)
 
+    MAX_FILE_SIZE = 100 * 1024
+    MAX_READ_SIZE = 1024 * 1024
+
     async def execute(self, path: str, content: str, backup: bool = True, **kwargs) -> ToolResult:
         try:
+            if len(content) > self.MAX_FILE_SIZE:
+                return ToolResult(
+                    tool_name=self.name,
+                    success=False,
+                    error=f"File content exceeds {self.MAX_FILE_SIZE // 1024}KB limit. Split into smaller files.",
+                )
+
             resolved = self.validate_path(path, self.project_root)
             os.makedirs(os.path.dirname(resolved), exist_ok=True)
 

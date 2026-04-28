@@ -18,7 +18,6 @@ from .models import (
     ProjectState,
     ReviewResult,
     ReviewVerdict,
-    SessionCostTracker,
     Task,
     TaskStatus,
     UserDecision,
@@ -46,11 +45,13 @@ class Orchestrator:
         self,
         config: Config,
         unsafe_mode: bool = False,
+        safe_mode: bool = False,
         interaction_mode: InteractionMode = InteractionMode.AUTO,
         dry_run: bool = False,
         max_budget: float = 0.0,
     ):
         self.config = config
+        self.safe_mode = safe_mode
         self.state = ProjectState(
             project_root=config.project.root,
             project_name=config.project.name,
@@ -62,21 +63,21 @@ class Orchestrator:
         self.state.cost_tracker.max_budget_usd = max_budget if max_budget > 0 else config.max_budget_usd
         self.state_manager = StateManager(config.project.root)
         self.llm_router = LLMRouter(config)
-        self.tools = self._build_tool_registry(unsafe_mode)
-        self.cost_tracker = SessionCostTracker(max_budget_usd=self.state.cost_tracker.max_budget_usd)
+        self.tools = self._build_tool_registry(unsafe_mode, safe_mode)
         self.ui = TerminalUI(ui_config=config.ui)
         self.supervisor: Optional[SupervisorAgent] = None
         self.workers: Dict[str, Any] = {}
         self._build_agents()
 
-    def _build_tool_registry(self, unsafe_mode: bool) -> ToolRegistry:
+    def _build_tool_registry(self, unsafe_mode: bool, safe_mode: bool = False) -> ToolRegistry:
         registry = ToolRegistry()
         root = self.config.project.root
 
         registry.register(ReadFileTool(root))
-        registry.register(WriteFileTool(root))
+        if not safe_mode:
+            registry.register(WriteFileTool(root))
         registry.register(ListFilesTool(root))
-        registry.register(ShellExecTool(root, unsafe_mode=unsafe_mode))
+        registry.register(ShellExecTool(root, unsafe_mode=unsafe_mode, safe_mode=safe_mode))
         registry.register(GitCommitTool(root))
         registry.register(GitDiffTool(root))
         registry.register(LinterTool(root, language=self.config.project.language))
@@ -92,6 +93,8 @@ class Orchestrator:
             "tool_call": self.ui.show_tool_call,
             "file_change": self.ui.show_file_change,
             "confirm_tool": self._confirm_tool_callback,
+            "stream_text": self.ui.show_stream_token,
+            "streaming_enabled": self.config.ui.streaming,
         }
 
         supervisor_config = self.config.supervisor
@@ -104,28 +107,28 @@ class Orchestrator:
             if worker_config.role == AgentRole.CODER:
                 agent = CoderAgent(
                     worker_config, worker_llm, self.tools,
-                    cost_tracker=self.cost_tracker,
+                    cost_tracker=self.state.cost_tracker,
                     ui_callbacks=ui_callbacks,
                     interaction_mode=self.state.interaction_mode,
                 )
             elif worker_config.role == AgentRole.TESTER:
                 agent = TesterAgent(
                     worker_config, worker_llm, self.tools,
-                    cost_tracker=self.cost_tracker,
+                    cost_tracker=self.state.cost_tracker,
                     ui_callbacks=ui_callbacks,
                     interaction_mode=self.state.interaction_mode,
                 )
             elif worker_config.role == AgentRole.RESEARCHER:
                 agent = ResearcherAgent(
                     worker_config, worker_llm, self.tools,
-                    cost_tracker=self.cost_tracker,
+                    cost_tracker=self.state.cost_tracker,
                     ui_callbacks=ui_callbacks,
                     interaction_mode=self.state.interaction_mode,
                 )
             else:
                 agent = CoderAgent(
                     worker_config, worker_llm, self.tools,
-                    cost_tracker=self.cost_tracker,
+                    cost_tracker=self.state.cost_tracker,
                     ui_callbacks=ui_callbacks,
                     interaction_mode=self.state.interaction_mode,
                 )
@@ -138,7 +141,7 @@ class Orchestrator:
             supervisor_llm,
             self.tools,
             workers=worker_agents,
-            cost_tracker=self.cost_tracker,
+            cost_tracker=self.state.cost_tracker,
             ui_callbacks=ui_callbacks,
             interaction_mode=self.state.interaction_mode,
         )
@@ -202,11 +205,12 @@ class Orchestrator:
         if not self.config.auto_git:
             return
         try:
+            subprocess.run(["git", "add", "-A"], cwd=self.config.project.root, capture_output=True, timeout=10)
             git_tool = self.tools.get("GitCommit")
             if git_tool:
                 result = await git_tool.execute(
                     message=f"[agentforge] task {task.id}: {task.description[:60]}",
-                    files=self._get_changed_files(),
+                    files=self._get_changed_files() or ["-A"],
                 )
                 if result.success:
                     self.state.git_history.append(result.output)
@@ -215,16 +219,24 @@ class Orchestrator:
             logger.warning(f"Auto git commit failed: {e}")
 
     def _get_changed_files(self) -> List[str]:
-        root = self.config.project.root
-        changed = []
-        for dirpath, dirs, files in os.walk(root):
-            dirs[:] = [d for d in dirs if d not in {".git", "__pycache__", "node_modules", ".agentforge", ".venv", "venv"}]
-            for f in files:
-                if f.endswith(".bak"):
-                    continue
-                rel = os.path.relpath(os.path.join(dirpath, f), root)
-                changed.append(rel)
-        return changed[:50]
+        try:
+            result = subprocess.run(
+                ["git", "diff", "--name-only"],
+                cwd=self.config.project.root,
+                capture_output=True, text=True, timeout=10,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout.strip().split("\n")
+            result2 = subprocess.run(
+                ["git", "diff", "--name-only", "--cached"],
+                cwd=self.config.project.root,
+                capture_output=True, text=True, timeout=10,
+            )
+            if result2.returncode == 0 and result2.stdout.strip():
+                return result2.stdout.strip().split("\n")
+        except Exception:
+            pass
+        return []
 
     def _assign_worker(self, task: Task):
         desc_lower = task.description.lower()
@@ -268,6 +280,19 @@ class Orchestrator:
         self.state.plan = plan
         self._topological_sort()
         self.state_manager.save(self.state)
+
+        if not self.state.plan:
+            self.ui.log_activity("Plan was empty - retrying")
+            plan = await self.supervisor.plan(self.state)
+            self.state.plan = plan
+            self._topological_sort()
+            self.state_manager.save(self.state)
+
+        if not self.state.plan:
+            self.ui.stop_live()
+            self.ui.log_activity("Failed to generate a plan")
+            return self.state
+
         self.ui.stop_live()
         self.ui.show_plan(self.state)
 
@@ -356,17 +381,24 @@ class Orchestrator:
         await self._handle_review(task, review, artifact)
 
     async def _execute_parallel_tasks(self, tasks: List[Task]) -> None:
-        coros = []
-        for task in tasks:
-            worker = self._assign_worker(task)
-            if not worker:
-                task.status = TaskStatus.BLOCKED
-                continue
-            self.ui.show_task_start(self.state.iteration, task.id, task.description, worker.name)
-            self.ui.update_live(self.state, current_task_id=task.id, current_agent=worker.name, phase="Parallel")
-            coros.append(self._execute_single_task(task))
+        for i in range(0, len(tasks), self.config.max_parallel_workers):
+            batch = tasks[i:i + self.config.max_parallel_workers]
+            coros = []
+            for task in batch:
+                worker = self._assign_worker(task)
+                if not worker:
+                    task.status = TaskStatus.BLOCKED
+                    continue
+                self.ui.show_task_start(self.state.iteration, task.id, task.description, worker.name)
+                self.ui.update_live(self.state, current_task_id=task.id, current_agent=worker.name, phase="Parallel")
+                coros.append(self._execute_single_task(task))
 
-        await asyncio.gather(*coros, return_exceptions=True)
+            results = await asyncio.gather(*coros, return_exceptions=True)
+            for task, result in zip(batch, results):
+                if isinstance(result, Exception):
+                    logger.error(f"Parallel task {task.id} failed: {result}")
+                    task.status = TaskStatus.ESCALATED
+                    self.ui.log_activity(f"Parallel task {task.id} failed: {str(result)[:60]}")
 
     async def _handle_review(self, task: Task, review: ReviewResult, artifact: Artifact) -> None:
         if review.verdict == ReviewVerdict.APPROVED:
@@ -430,16 +462,26 @@ class Orchestrator:
         tasks = self.state.plan
         task_map = {t.id: t for t in tasks}
         visited = set()
+        in_stack = set()
         order = []
 
         def visit(task_id: str):
             if task_id in visited:
                 return
-            visited.add(task_id)
+            if task_id in in_stack:
+                cycle_task = task_map.get(task_id)
+                if cycle_task:
+                    cycle_task.dependencies = []
+                    logger.warning(f"Removed circular dependency on task {task_id}")
+                return
+            in_stack.add(task_id)
             if task_id in task_map:
                 for dep in task_map[task_id].dependencies:
                     if dep in task_map:
                         visit(dep)
+            in_stack.discard(task_id)
+            visited.add(task_id)
+            if task_id in task_map:
                 order.append(task_map[task_id])
 
         for task in tasks:

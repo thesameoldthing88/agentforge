@@ -56,9 +56,14 @@ class OpenAIProvider(LLMProvider):
         tool_calls_parsed = []
         if choice.message.tool_calls:
             for tc in choice.message.tool_calls:
+                try:
+                    args = json.loads(tc.function.arguments) if tc.function.arguments else {}
+                except json.JSONDecodeError:
+                    logger.warning("Malformed tool call arguments from LLM, using empty dict")
+                    args = {}
                 tool_calls_parsed.append({
                     "tool_name": tc.function.name,
-                    "arguments": json.loads(tc.function.arguments),
+                    "arguments": args,
                 })
 
         tokens = response.usage.total_tokens if response.usage else 0

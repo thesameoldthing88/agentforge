@@ -70,9 +70,14 @@ class AnthropicProvider(LLMProvider):
             if block.type == "text":
                 content_text += block.text
             elif block.type == "tool_use":
+                try:
+                    args = block.input if isinstance(block.input, dict) else json.loads(block.input)
+                except (json.JSONDecodeError, TypeError):
+                    logger.warning("Malformed tool call arguments from Anthropic, using empty dict")
+                    args = {}
                 tool_calls_parsed.append({
                     "tool_name": block.name,
-                    "arguments": block.input if isinstance(block.input, dict) else json.loads(block.input),
+                    "arguments": args,
                 })
 
         tokens = (response.usage.input_tokens + response.usage.output_tokens) if response.usage else 0

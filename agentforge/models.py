@@ -220,9 +220,9 @@ class ProjectState(BaseModel):
 
     def all_tasks_done(self) -> bool:
         return all(
-            t.status in (TaskStatus.APPROVED, TaskStatus.ESCALATED)
+            t.status == TaskStatus.APPROVED
             for t in self.plan
-        )
+        ) and len(self.plan) > 0
 
     def progress_pct(self) -> float:
         if not self.plan:

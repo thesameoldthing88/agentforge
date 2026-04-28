@@ -89,11 +89,13 @@ def validate_api_keys(config_dict: dict) -> List[str]:
             if not pconf.get("api_key"):
                 issues.append("Anthropic API key not set. Run: set ANTHROPIC_API_KEY=your-key")
         elif provider == "ollama":
-            import httpx
+            base = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
             try:
-                base = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
+                import httpx
                 with httpx.Client(timeout=3.0) as client:
                     client.get(f"{base}/api/tags")
+            except ImportError:
+                pass
             except Exception:
                 issues.append("Ollama not reachable at default URL. Ensure 'ollama serve' is running.")
 
