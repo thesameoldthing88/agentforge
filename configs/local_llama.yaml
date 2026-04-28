@@ -1,0 +1,69 @@
+project:
+  name: "Local LLM Project"
+  root: "."
+  language: "python"
+
+supervisor:
+  agent_id: "supervisor"
+  name: "Supervisor"
+  role: "supervisor"
+  model: "llama3"
+  provider: "ollama"
+  temperature: 0.3
+  max_tokens: 4096
+  tools:
+    - "ReadFile"
+    - "ListFiles"
+    - "ShellExec"
+    - "RunTests"
+    - "Linter"
+    - "CodeSearch"
+
+workers:
+  coder:
+    agent_id: "coder"
+    name: "Coder"
+    role: "coder"
+    model: "llama3"
+    provider: "ollama"
+    temperature: 0.2
+    max_tokens: 4096
+    tools:
+      - "ReadFile"
+      - "WriteFile"
+      - "ShellExec"
+      - "Linter"
+      - "CodeSearch"
+
+  tester:
+    agent_id: "tester"
+    name: "Tester"
+    role: "tester"
+    model: "llama3"
+    provider: "ollama"
+    temperature: 0.1
+    max_tokens: 2048
+    tools:
+      - "ReadFile"
+      - "WriteFile"
+      - "ShellExec"
+      - "RunTests"
+
+sandbox:
+  type: "local"
+  image: "agentforge-sandbox:latest"
+  memory_limit: "2g"
+  cpu_limit: 1.0
+  network: "restricted"
+
+ui:
+  type: "terminal"
+  show_agent_thinking: true
+  show_tool_calls: true
+  show_file_changes: true
+
+max_iterations: 50
+max_task_retries: 3
+quality_threshold: 0.8
+logging_level: "INFO"
+logging_file: ".agentforge/agentforge.log"
